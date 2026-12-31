@@ -53,7 +53,7 @@ func TestOrderAndAlarm(t *testing.T) {
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
 	time.Sleep(200 * time.Millisecond)
-	b.take(50)
+	b.take(context.Background(), 77, 50)
 	time.Sleep(60 * time.Millisecond)
 	l := logs()
 	has(t, l, `Заказ #77\nОт: Аня\n\nСайт кофейни`, "Заказ передан", "/call")
@@ -77,7 +77,7 @@ func TestNoCallAtNight(t *testing.T) {
 	b.now = func() time.Time { return time.Date(2027, 1, 2, 23, 30, 0, 0, almaty) }
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
 	time.Sleep(70 * time.Millisecond)
-	b.take(50)
+	b.take(context.Background(), 77, 50)
 	has(t, logs(), "⏰", `"disable_notification":true`)
 	if strings.Contains(logs(), "/call") {
 		t.Fatal(logs())
@@ -87,7 +87,7 @@ func TestNoCallAtNight(t *testing.T) {
 func TestAcceptStopsAlarm(t *testing.T) {
 	b, logs := setup(t, 5, 100*time.Millisecond)
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
-	cb := &Callback{ID: "c", From: User{ID: 1}, Message: &Message{ID: 50, Text: "🔔 Заказ #77\nОт: Аня"}}
+	cb := &Callback{ID: "c", Data: "take", From: User{ID: 1}, Message: &Message{ID: 50, Text: "🔔 Заказ #77\nОт: Аня"}}
 	b.Handle(context.Background(), Update{ID: 2, Callback: cb})
 	time.Sleep(250 * time.Millisecond)
 	has(t, logs(), "взят в работу")
@@ -133,5 +133,95 @@ func TestWebhookSecret(t *testing.T) {
 		if w.Code != want {
 			t.Fatal(sec, w.Code)
 		}
+	}
+}
+
+func count(l, s string) int { return strings.Count(l, s) }
+
+func TestCallsAtOnceAndOnlyOnce(t *testing.T) {
+	b, logs := setup(t, 5)
+	b.callUser = "@boss"
+	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
+	b.Handle(context.Background(), msg(2, 77, "И ещё меню"))
+	time.Sleep(100 * time.Millisecond)
+	l := logs()
+	has(t, l, "pinChatMessage")
+	if count(l, "/call ") != 1 || count(l, "🔔") != 2 {
+		t.Fatal(l)
+	}
+}
+
+func TestFailedCallRetriesAndReports(t *testing.T) {
+	b, logs := setup(t, 5)
+	var mu sync.Mutex
+	calls := 0
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+		w.WriteHeader(503)
+	}))
+	defer s.Close()
+	b.callURL, b.callUser, b.retry = s.URL, "@boss", time.Millisecond
+	b.ring()
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 3 {
+		t.Fatal(calls)
+	}
+	has(t, logs(), "Не смог позвонить", "HTTP 503")
+}
+
+func TestRestoreAfterRestart(t *testing.T) {
+	b, _ := setup(t, 5)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		io.WriteString(w, `{"ok":true,"result":{"pinned_message":{"message_id":50,"text":"🔔 Заказ #77\nОт: Аня"}}}`)
+	}))
+	defer s.Close()
+	b.tgBase = s.URL
+	b.restore(context.Background())
+	if !b.isWaiting(77, 50) {
+		t.Fatal("заказ не восстановлен")
+	}
+}
+
+func TestKeepAwakeOnlyWithOrders(t *testing.T) {
+	b, logs := setup(t, 5)
+	go b.keepAwake(b.tgBase+"/ping", 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	if strings.Contains(logs(), "/ping") {
+		t.Fatal("лишний запрос")
+	}
+	b.wait(77, 50)
+	time.Sleep(100 * time.Millisecond)
+	has(t, logs(), "/ping")
+}
+
+func TestGreetingAndStrangers(t *testing.T) {
+	b, logs := setup(t, 5)
+	b.callUser = "@boss"
+	b.Handle(context.Background(), msg(1, 77, "/start"))
+	b.Handle(context.Background(), msg(2, 77, "/call"))
+	b.Handle(context.Background(), Update{ID: 3, Callback: &Callback{ID: "c", Data: "example", From: User{ID: 77}}})
+	b.Handle(context.Background(), Update{ID: 4, Callback: &Callback{ID: "d", Data: "take", From: User{ID: 66},
+		Message: &Message{ID: 50, Text: "🔔 Заказ #77\nОт: Аня"}}})
+	l := logs()
+	has(t, l, "Привет, Аня!", "Пример заказа:")
+	if strings.Contains(l, "/call ") || strings.Contains(l, "взят в работу") {
+		t.Fatal(l)
+	}
+}
+
+func TestFlood(t *testing.T) {
+	b, _ := setup(t, 5)
+	b.minute = time.Now().Unix() / 60
+	n := 0
+	for i := 0; i < perMinute+5; i++ {
+		if b.flood(77) {
+			n++
+		}
+	}
+	if n == 0 || b.flood(1) {
+		t.Fatal(n)
 	}
 }

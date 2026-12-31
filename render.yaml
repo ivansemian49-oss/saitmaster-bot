@@ -15,3 +15,5 @@ services:
         sync: false
       - key: DAILY_LIMIT
         value: "10"
+      - key: REMIND_MINUTES
+        value: "30"
