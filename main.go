@@ -13,7 +13,6 @@ import (
 	"html"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -41,7 +40,7 @@ const (
 	ownerHelp = "👋 Привет! Ты владелец бота, заказы приходят сюда.\n\n" +
 		"✅ «Беру» — принять заказ и остановить звонки.\n" +
 		"↩️ Ответ на сообщение «🔔 Заказ #…» уйдёт клиенту: текст или файл.\n" +
-		"📞 /call — проверить звонок."
+		"📞 /call — настроить и проверить громкий сигнал."
 	maxLen    = 3000
 	perMinute = 20              // больше сообщений в минуту от одного человека не обрабатываем
 	callPause = 2 * time.Minute // не звоним чаще, даже если заказов несколько
@@ -83,6 +82,8 @@ type Bot struct {
 	every         time.Duration // пауза между напоминаниями
 	callUser      string        // @username для звонка; пусто — без звонков
 	callURL       string
+	pushURL       string
+	pushTopic     string        // секретный канал ntfy: кто знает имя, тот видит уведомления
 	retry         time.Duration // пауза перед повтором неудачного звонка
 	now           func() time.Time
 
@@ -98,7 +99,8 @@ type Bot struct {
 }
 
 func NewBot(token, tgBase string, owner int64, limit int, every time.Duration) *Bot {
-	return &Bot{token: token, tgBase: tgBase, owner: owner, dailyLimit: limit, every: every,
+	sum := sha256.Sum256([]byte("ntfy:" + token))
+	return &Bot{pushURL: "https://ntfy.sh/", pushTopic: "saitmaster-" + hex.EncodeToString(sum[:])[:24], token: token, tgBase: tgBase, owner: owner, dailyLimit: limit, every: every,
 		callURL: "https://api.callmebot.com/start.php", now: time.Now, retry: time.Minute,
 		client: &http.Client{Timeout: 70 * time.Second},
 		used:   map[int64]int{}, seen: map[int64]time.Time{}, waiting: map[int64]int64{}, recent: map[int64]int{}}
@@ -433,11 +435,8 @@ func (b *Bot) alarm(client, msg int64) {
 	}
 }
 
-// ring звонит владельцу. Если сервис звонков недоступен, пробует ещё дважды и сообщает о неудаче.
+// ring зовёт владельца: громкий сигнал через ntfy и, если задан CALL_USER, ещё и звонок в Telegram.
 func (b *Bot) ring() {
-	if b.callUser == "" {
-		return
-	}
 	b.mu.Lock()
 	if !b.lastCall.IsZero() && time.Since(b.lastCall) < callPause {
 		b.mu.Unlock()
@@ -446,22 +445,53 @@ func (b *Bot) ring() {
 	b.lastCall = time.Now()
 	b.mu.Unlock()
 
+	if b.callUser != "" {
+		go func() { // CallMeBot нестабилен, поэтому он только дополняет сигнал
+			answer, err := b.dial(context.Background())
+			log.Printf("звонок: %q, ошибка: %v", answer, err)
+		}()
+	}
 	var err error
 	for try := 0; try < 3; try++ {
 		if try > 0 {
 			time.Sleep(b.retry)
 		}
-		var answer string
-		answer, err = b.dial(context.Background())
-		log.Printf("звонок: %q, ошибка: %v", answer, err)
-		var ne net.Error
-		if err == nil || errors.As(err, &ne) && ne.Timeout() {
-			return // при таймауте звонок мог уже пройти, второй раз не беспокоим
+		if err = b.push(context.Background()); err == nil {
+			return
 		}
+		log.Print("сигнал: ", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	b.say(ctx, b.owner, "⚠️ Не смог позвонить: "+err.Error()+"\nПроверить звонок: /call")
+	b.say(ctx, b.owner, "⚠️ Не смог отправить громкий сигнал: "+err.Error()+"\nПроверить: /call")
+}
+
+// push отправляет срочное уведомление. Данных клиента в нём нет: они остаются в Telegram.
+func (b *Bot) push(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	data, err := json.Marshal(map[string]any{"topic": b.pushTopic, "title": "Новый заказ на сайт",
+		"message": "Заказ ждёт ответа. Открой Telegram.", "priority": 5, "tags": []string{"bell"}})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", b.pushURL, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return errors.New("ntfy: превышен бесплатный лимит, попробую позже")
+	}
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("ntfy ответил HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 var tagRe = regexp.MustCompile(`(?s)<(script|style).*?</(script|style)>|<[^>]*>`)
@@ -496,8 +526,18 @@ func (b *Bot) dial(ctx context.Context) (string, error) {
 }
 
 func (b *Bot) testCall(ctx context.Context) {
+	b.say(ctx, b.owner, "🔔 Громкий сигнал через бесплатное приложение ntfy:\n\n"+
+		"1. Установи ntfy из Google Play или App Store.\n"+
+		"2. Нажми «+» и подпишись на канал из следующего сообщения.\n"+
+		"3. Android: в настройках ntfy включи «Keep alerting for highest priority» — будет звонить, пока не закроешь.\n\n"+
+		"Имя канала никому не показывай: это как пароль.")
+	b.say(ctx, b.owner, b.pushTopic)
+	if err := b.push(ctx); err != nil {
+		b.say(ctx, b.owner, "⚠️ Сигнал не отправлен: "+err.Error())
+	} else {
+		b.say(ctx, b.owner, "✅ Пробный сигнал отправлен. Если подписался только что, отправь /call ещё раз.")
+	}
 	if b.callUser == "" {
-		b.say(ctx, b.owner, "Звонки выключены: в настройках сервера не задан CALL_USER (твой @username).")
 		return
 	}
 	b.say(ctx, b.owner, "📞 Звоню на "+b.callUser+"…")
@@ -603,7 +643,7 @@ func main() {
 	if u := strings.TrimPrefix(env("CALL_USER", ""), "@"); u != "" {
 		b.callUser = "@" + u
 	} else {
-		log.Print("CALL_USER не задан: звонков не будет")
+		log.Print("CALL_USER не задан: звонка в Telegram не будет, только сигнал ntfy")
 	}
 	ctx := context.Background()
 	b.restore(ctx)

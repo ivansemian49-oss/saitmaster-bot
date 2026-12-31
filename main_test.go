@@ -28,6 +28,7 @@ func setup(t *testing.T, limit int, every ...time.Duration) (*Bot, func() string
 	}
 	b := NewBot("TOK", s.URL, 1, limit, d)
 	b.callURL = s.URL + "/call"
+	b.pushURL = s.URL + "/push"
 	b.now = func() time.Time { return time.Date(2027, 1, 2, 12, 0, 0, 0, almaty) }
 	return b, func() string { mu.Lock(); defer mu.Unlock(); return logs.String() }
 }
@@ -79,7 +80,7 @@ func TestNoCallAtNight(t *testing.T) {
 	time.Sleep(70 * time.Millisecond)
 	b.take(context.Background(), 77, 50)
 	has(t, logs(), "⏰", `"disable_notification":true`)
-	if strings.Contains(logs(), "/call") {
+	if strings.Contains(logs(), "/call") || strings.Contains(logs(), "/push") {
 		t.Fatal(logs())
 	}
 }
@@ -145,8 +146,8 @@ func TestCallsAtOnceAndOnlyOnce(t *testing.T) {
 	b.Handle(context.Background(), msg(2, 77, "И ещё меню"))
 	time.Sleep(100 * time.Millisecond)
 	l := logs()
-	has(t, l, "pinChatMessage")
-	if count(l, "/call ") != 1 || count(l, "🔔") != 2 {
+	has(t, l, "pinChatMessage", b.pushTopic, `"priority":5`)
+	if count(l, "/call ") != 1 || count(l, "/push ") != 1 || count(l, "🔔") != 2 {
 		t.Fatal(l)
 	}
 }
@@ -162,14 +163,14 @@ func TestFailedCallRetriesAndReports(t *testing.T) {
 		w.WriteHeader(503)
 	}))
 	defer s.Close()
-	b.callURL, b.callUser, b.retry = s.URL, "@boss", time.Millisecond
+	b.pushURL, b.retry = s.URL, time.Millisecond
 	b.ring()
 	mu.Lock()
 	defer mu.Unlock()
 	if calls != 3 {
 		t.Fatal(calls)
 	}
-	has(t, logs(), "Не смог позвонить", "HTTP 503")
+	has(t, logs(), "Не смог отправить громкий сигнал", "HTTP 503")
 }
 
 func TestRestoreAfterRestart(t *testing.T) {
@@ -207,7 +208,7 @@ func TestGreetingAndStrangers(t *testing.T) {
 		Message: &Message{ID: 50, Text: "🔔 Заказ #77\nОт: Аня"}}})
 	l := logs()
 	has(t, l, "Привет, Аня!", "Пример заказа:")
-	if strings.Contains(l, "/call ") || strings.Contains(l, "взят в работу") {
+	if strings.Contains(l, b.pushTopic) || strings.Contains(l, "/call ") || strings.Contains(l, "взят в работу") {
 		t.Fatal(l)
 	}
 }
@@ -224,4 +225,28 @@ func TestFlood(t *testing.T) {
 	if n == 0 || b.flood(1) {
 		t.Fatal(n)
 	}
+}
+
+func TestPushHidesCustomerAndToken(t *testing.T) {
+	b, logs := setup(t, 5)
+	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
+	time.Sleep(50 * time.Millisecond)
+	found := false
+	for _, line := range strings.Split(logs(), "\n") {
+		if strings.HasPrefix(line, "/push ") {
+			found = true
+			if strings.Contains(line, "Аня") || strings.Contains(line, "кофейни") || strings.Contains(line, "TOK") {
+				t.Fatal(line)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("сигнала нет")
+	}
+}
+
+func TestOwnerCallCommand(t *testing.T) {
+	b, logs := setup(t, 5)
+	b.Handle(context.Background(), msg(1, 1, "/call"))
+	has(t, logs(), "/push ", b.pushTopic, "Пробный сигнал отправлен")
 }
