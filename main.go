@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -60,7 +61,10 @@ type Bot struct {
 	owner         int64
 	client        *http.Client
 	dailyLimit    int
-	remind        []time.Duration // паузы между напоминаниями
+	every         time.Duration // пауза между напоминаниями
+	callUser      string        // @username для звонка; пусто — без звонков
+	callURL       string
+	now           func() time.Time
 
 	mu      sync.Mutex
 	used    map[int64]int
@@ -69,8 +73,9 @@ type Bot struct {
 	waiting map[int64]bool // сообщения о заказах, на которые владелец ещё не ответил
 }
 
-func NewBot(token, tgBase string, owner int64, limit int, remind []time.Duration) *Bot {
-	return &Bot{token: token, tgBase: tgBase, owner: owner, dailyLimit: limit, remind: remind,
+func NewBot(token, tgBase string, owner int64, limit int, every time.Duration) *Bot {
+	return &Bot{token: token, tgBase: tgBase, owner: owner, dailyLimit: limit, every: every,
+		callURL: "https://api.callmebot.com/start.php", now: time.Now,
 		client: &http.Client{Timeout: 70 * time.Second},
 		used:   map[int64]int{}, seen: map[int64]time.Time{}, waiting: map[int64]bool{}}
 }
@@ -270,23 +275,58 @@ func (b *Bot) order(ctx context.Context, m *Message) {
 	b.say(ctx, m.Chat.ID, "Заказ передан! Когда сайт будет готов, пришлю его сюда.")
 }
 
+// Казахстан живёт по UTC+5, а сервер — по UTC.
+var almaty = time.FixedZone("Almaty", 5*60*60)
+
+// night — с 23:00 до 08:00 по Алматы не звоним и напоминаем без звука.
+func night(t time.Time) bool {
+	h := t.In(almaty).Hour()
+	return h >= 23 || h < 8
+}
+
+// alarm напоминает о заказе, пока владелец не нажмёт «Беру» или не ответит.
 func (b *Bot) alarm(msg int64) {
-	for _, d := range b.remind {
-		time.Sleep(d)
+	for {
+		time.Sleep(b.every)
 		b.mu.Lock()
 		waiting := b.waiting[msg]
 		b.mu.Unlock()
 		if !waiting {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		quiet := night(b.now())
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		if err := b.call(ctx, "sendMessage", map[string]any{"chat_id": b.owner, "text": "⏰ Заказ ждёт ответа!",
-			"reply_parameters": map[string]any{"message_id": msg}}, nil); err != nil {
+			"disable_notification": quiet, "reply_parameters": map[string]any{"message_id": msg}}, nil); err != nil {
 			log.Print(err)
+		}
+		if !quiet {
+			b.ring(ctx)
 		}
 		cancel()
 	}
-	b.take(msg)
+}
+
+// ring звонит владельцу в Telegram через сторонний сервис CallMeBot.
+func (b *Bot) ring(ctx context.Context) {
+	if b.callUser == "" {
+		return
+	}
+	q := url.Values{"user": {b.callUser}, "text": {"Новый заказ на сайт ждёт ответа"},
+		"lang": {"ru-RU-Standard-A"}, "rpt": {"2"}}
+	req, err := http.NewRequestWithContext(ctx, "GET", b.callURL+"?"+q.Encode(), nil)
+	if err != nil {
+		log.Print(err)
+		return
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		log.Print("звонок: ", err)
+		return
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
+	log.Printf("звонок: HTTP %d: %s", resp.StatusCode, body)
 }
 
 func (b *Bot) spawn(u Update) {
@@ -355,11 +395,14 @@ func main() {
 		log.Fatal("DAILY_LIMIT должен быть числом")
 	}
 	b := NewBot(token, "https://api.telegram.org", owner, limit,
-		[]time.Duration{2 * time.Minute, 3 * time.Minute, 5 * time.Minute})
+		30*time.Minute)
+	if u := strings.TrimPrefix(env("CALL_USER", ""), "@"); u != "" {
+		b.callUser = "@" + u
+	}
 	ctx := context.Background()
 
-	url := env("PUBLIC_URL", env("RENDER_EXTERNAL_URL", ""))
-	if url == "" {
+	public := env("PUBLIC_URL", env("RENDER_EXTERNAL_URL", ""))
+	if public == "" {
 		if err := b.call(ctx, "deleteWebhook", map[string]any{}, nil); err != nil {
 			log.Fatal(err)
 		}
@@ -373,7 +416,7 @@ func main() {
 	http.HandleFunc("GET /", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok") })
 	go func() {
 		time.Sleep(time.Second)
-		if err := b.call(ctx, "setWebhook", map[string]any{"url": strings.TrimRight(url, "/") + "/webhook",
+		if err := b.call(ctx, "setWebhook", map[string]any{"url": strings.TrimRight(public, "/") + "/webhook",
 			"secret_token": secret, "allowed_updates": []string{"message", "callback_query"}}, nil); err != nil {
 			log.Fatal(err)
 		}

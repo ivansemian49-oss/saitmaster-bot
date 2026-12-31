@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func setup(t *testing.T, limit int, remind ...time.Duration) (*Bot, func() string) {
+func setup(t *testing.T, limit int, every ...time.Duration) (*Bot, func() string) {
 	var mu sync.Mutex
 	var logs strings.Builder
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -22,7 +22,14 @@ func setup(t *testing.T, limit int, remind ...time.Duration) (*Bot, func() strin
 		io.WriteString(w, `{"ok":true,"result":{"message_id":50}}`)
 	}))
 	t.Cleanup(s.Close)
-	return NewBot("TOK", s.URL, 1, limit, remind), func() string { mu.Lock(); defer mu.Unlock(); return logs.String() }
+	d := time.Hour
+	if len(every) > 0 {
+		d = every[0]
+	}
+	b := NewBot("TOK", s.URL, 1, limit, d)
+	b.callURL = s.URL + "/call"
+	b.now = func() time.Time { return time.Date(2027, 1, 2, 12, 0, 0, 0, almaty) }
+	return b, func() string { mu.Lock(); defer mu.Unlock(); return logs.String() }
 }
 
 func msg(id, from int64, text string) Update {
@@ -41,14 +48,39 @@ func has(t *testing.T, l string, want ...string) {
 }
 
 func TestOrderAndAlarm(t *testing.T) {
-	b, logs := setup(t, 5, 10*time.Millisecond, 10*time.Millisecond)
+	b, logs := setup(t, 5, 20*time.Millisecond)
+	b.callUser = "@boss"
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
 	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
 	time.Sleep(200 * time.Millisecond)
+	b.take(50)
+	time.Sleep(60 * time.Millisecond)
 	l := logs()
-	has(t, l, `Заказ #77\nОт: Аня\n\nСайт кофейни`, "Заказ передан")
-	if strings.Count(l, "⏰") != 2 || strings.Count(l, "🔔") != 1 {
+	has(t, l, `Заказ #77\nОт: Аня\n\nСайт кофейни`, "Заказ передан", "/call")
+	if strings.Count(l, "⏰") < 4 || strings.Count(l, "🔔") != 1 {
 		t.Fatal(l)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if logs() != l {
+		t.Fatal("напоминания не остановились")
+	}
+}
+
+func TestNoCallAtNight(t *testing.T) {
+	for h, want := range map[int]bool{22: false, 23: true, 3: true, 7: true, 8: false} {
+		if night(time.Date(2027, 1, 2, h, 0, 0, 0, almaty)) != want {
+			t.Fatal(h)
+		}
+	}
+	b, logs := setup(t, 5, 20*time.Millisecond)
+	b.callUser = "@boss"
+	b.now = func() time.Time { return time.Date(2027, 1, 2, 23, 30, 0, 0, almaty) }
+	b.Handle(context.Background(), msg(1, 77, "Сайт кофейни"))
+	time.Sleep(70 * time.Millisecond)
+	b.take(50)
+	has(t, logs(), "⏰", `"disable_notification":true`)
+	if strings.Contains(logs(), "/call") {
+		t.Fatal(logs())
 	}
 }
 
